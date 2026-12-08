@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+/**
+ * proxy.js – a tiny, dependency‑free reverse proxy
+ *
+ * What it does
+ * ------------
+ * • Listens on the port given by `PORT` (default 8080).  
+ * • For every incoming request it forwards the request to the base URL set in
+ *   the environment variable `TARGET_BASE`.  
+ * • All HTTP method, query‑string, headers and body are preserved.  
+ * • The response (status, headers, body) is streamed back to the client unchanged
+ *   (except for hop‑by‑hop headers).  
+ *
+ * Why “one file”?
+ * ---------------
+ * It uses only the built‑in `http`/`https` modules, so you don’t need a
+ * `package.json` or any `npm install`. Perfect for pasting into the GitHub
+ * “new file” box and running locally or on any platform that can execute
+ * `node`.
+ *
+ * --------------------------------------------------------------
+ * QUICK START (after cloning):
+ *   $ node proxy.js               # runs on http://localhost:8080
+ *
+ *   # Example: forward VirusTotal API calls
+ *   $ TARGET_BASE=https://www.virustotal.com/api/v3 node proxy.js
+ *
+ *   # Then call the proxy:
+ *   $ curl http://localhost:8080/files/abcdef
+ *   # → actually hits https://www.virustotal.com/api/v3/files/abcdef
+ *
+ * --------------------------------------------------------------
+ */
+
+const http   = require('http');
+const https  = require('https');
+const url    = require('url');
+
+// ----- Configuration -------------------------------------------------
+const PORT        = process.env.PORT || 8080;
+const TARGET_BASE = process.env.TARGET_BASE; // e.g. https://www.virustotal.com/api/v3
+
+if (!TARGET_BASE) {
+  console.error('❌  ERROR: Environment variable TARGET_BASE is required.');
+  process.exit(1);
+}
+
+// Parse the target base once so we can reuse its components
+const targetParsed = url.parse(TARGET_BASE);
+const isTargetTLS = targetParsed.protocol === 'https:';
+
+// ----- Helper: copy selected headers (skip hop‑by‑hop) ---------------
+function filterHeaders(incoming) {
+  const hopByHop = new Set([
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+  ]);
+  const out = {};
+  for (const [k, v] of Object.entries(incoming)) {
+    if (!hopByHop.has(k.toLowerCase())) out[k] = v;
+  }
+  return out;
+}
+
+// ----- Server ---------------------------------------------------------
+const server = http.createServer((req, res) => {
+  // Build the full URL we are going to request from the target
+  const targetPath = req.url; // includes query string already
+  const targetUrl  = `${TARGET_BASE.replace(/\/+$/, '')}${targetPath}`;
+  const parsedUrl  = url.parse(targetUrl);
+
+  const options = {
+    protocol: parsedUrl.protocol,
+    hostname: parsedUrl.hostname,
+    port:     parsedUrl.port,
+    method:   req.method,
+    path:     parsedUrl.path,
+    headers:  filterHeaders(req.headers),
+  };
+
+  // Choose http or https module based on target protocol
+  const proxyReq = (isTargetTLS ? https : http).request(options, proxyRes => {
+    // Forward status code
+    res.writeHead(proxyRes.statusCode, filterHeaders(proxyRes.headers));
+    // Pipe the response body straight to the client
+    proxyRes.pipe(res);
+  });
+
+  // Error handling on the outbound request
+  proxyReq.on('error', err => {
+    console.error('⚠️  Proxy error:', err.message);
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Bad gateway', details: err.message }));
+  });
+
+  // Pipe the request body (if any) to the target
+  req.pipe(proxyReq);
+});
+
+// ----- Start -----------------------------------------------------------
+server.listen(PORT, () => {
+  console.log(`🚀 Proxy listening on http://localhost:${PORT}`);
+  console.log(`🔗 Forwarding to ${TARGET_BASE}`);
+});
